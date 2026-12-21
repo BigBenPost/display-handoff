@@ -1,0 +1,166 @@
+name: Release display-handoff
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing annotated git tag on main to publish (defaults to v<VERSION>)'
+        required: false
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify and checkout existing release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "push" ]; then
+            TAG="${REF_NAME}"
+          else
+            TAG="${INPUT_TAG}"
+            if [ -z "${TAG}" ]; then
+              TAG="v$(tr -d '\r\n' < VERSION)"
+            fi
+          fi
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag format (expected vMAJOR.MINOR.PATCH): ${TAG}" >&2
+            exit 1
+          fi
+          if ! git rev-parse --verify --quiet "refs/tags/${TAG}" >/dev/null; then
+            echo "Release tag does not exist: ${TAG}" >&2
+            exit 1
+          fi
+          TAG_TYPE="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" --jq '.object.type')"
+          if [ "${TAG_TYPE}" != "tag" ]; then
+            echo "Release tag ${TAG} must be an annotated (or signed) tag, not a lightweight tag (got: ${TAG_TYPE})" >&2
+            exit 1
+          fi
+          TAG_COMMIT="$(git rev-list -n 1 "refs/tags/${TAG}")"
+          if ! git merge-base --is-ancestor "${TAG_COMMIT}" origin/main; then
+            echo "Release tag ${TAG} (${TAG_COMMIT}) is not reachable from origin/main" >&2
+            exit 1
+          fi
+          git checkout --detach "refs/tags/${TAG}"
+          HEAD_COMMIT="$(git rev-parse HEAD)"
+          if [ "${HEAD_COMMIT}" != "${TAG_COMMIT}" ]; then
+            echo "HEAD (${HEAD_COMMIT}) does not match tag ${TAG} (${TAG_COMMIT})" >&2
+            exit 1
+          fi
+          VERSION="$(tr -d '\r\n' < VERSION)"
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "Tag ${TAG} does not match VERSION (${VERSION})" >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "asset=display-handoff-${TAG}.zip" >> "$GITHUB_OUTPUT"
+      - name: Verify release does not already exist (immutable releases)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "error: GitHub Release ${TAG} already exists; refusing to overwrite immutable release assets" >&2
+            exit 1
+          fi
+      - name: Verify lint, builds, unit tests, and integration tests
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          for script in install.sh uninstall.sh package.sh tests/*.sh; do
+            bash -n "$script"
+          done
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+          shellcheck install.sh uninstall.sh package.sh tests/*.sh
+          /usr/bin/plutil -lint local.display-handoff.plist
+          swiftc -swift-version 5 -O Decision.swift main.swift -o "$RUNNER_TEMP/display-handoff"
+          swiftc -swift-version 6 -O Decision.swift main.swift -o "$RUNNER_TEMP/display-handoff-swift6"
+          swiftc -swift-version 5 -target arm64-apple-macos11.0 -O Decision.swift main.swift -o "$RUNNER_TEMP/display-handoff-macos11"
+          "$RUNNER_TEMP/display-handoff" --help | grep -q 'usage: display-handoff'
+          actual_version="$("$RUNNER_TEMP/display-handoff" --version)"
+          test "$actual_version" = "display-handoff ${VERSION}"
+          grep -q "Version-${VERSION}-" README.md
+          swiftc -swift-version 6 -O Decision.swift tests/test_decision.swift -o "$RUNNER_TEMP/test_decision"
+          "$RUNNER_TEMP/test_decision"
+          DISPLAY_HANDOFF_BIN="$RUNNER_TEMP/display-handoff" bash tests/test_install.sh
+      - name: Package source archive, checksums, and release notes
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/release-assets"
+          mkdir -p "$out_dir"
+          bash package.sh "$out_dir/$ASSET"
+          zip_listing="$(unzip -Z1 "$out_dir/$ASSET")"
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/VERSION$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/Decision\.swift$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/main\.swift$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/install\.sh$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/local\.display-handoff\.plist$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/LICENSE$'
+          if printf '%s\n' "$zip_listing" | grep -Eq '(/|^)(\.git(/|$)|\.github(/|$)|display-handoff$)'; then
+            echo "unexpected git, workflow, or binary artifact in source archive" >&2
+            exit 1
+          fi
+          (cd "$out_dir" && shasum -a 256 "$ASSET" > SHA256SUMS.txt)
+          python3 - "$VERSION" "$TAG" "$ASSET" "$out_dir/RELEASE_NOTES.md" <<'PY'
+          import pathlib, re, sys
+          version, tag, asset, out_path = sys.argv[1:5]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+          parts = re.split(r"^## ", text, flags=re.M)
+          hit = next((p for p in parts if p.startswith(version + " ") or p.startswith(version + "\n")), None)
+          if hit is None:
+              raise SystemExit(f"CHANGELOG.md has no section for version {version}")
+          body = hit.split("\n", 1)[1].strip() if "\n" in hit else ""
+          if not body:
+              raise SystemExit(f"CHANGELOG.md section for version {version} is empty")
+          notes = (
+              f"{body}\n\n"
+              "### Install from source archive\n\n"
+              f"Download `{asset}` (verify with `shasum -a 256 -c SHA256SUMS.txt`), unzip it into a parent folder such as `~/.local/share` (the archive contains a `display-handoff/` root directory), and run:\n\n"
+              "```bash\n"
+              f"mkdir -p ~/.local/share && unzip {asset} -d ~/.local/share\n"
+              "cd ~/.local/share/display-handoff && bash install.sh\n"
+              "```\n"
+          )
+          pathlib.Path(out_path).write_text(notes, encoding="utf-8")
+          PY
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          ASSET: ${{ steps.meta.outputs.asset }}
+        run: |
+          set -euo pipefail
+          out_dir="$RUNNER_TEMP/release-assets"
+          gh release create "${TAG}" "$out_dir/${ASSET}" "$out_dir/SHA256SUMS.txt" \
+            --title "display-handoff ${TAG}" \
+            --notes-file "$out_dir/RELEASE_NOTES.md"

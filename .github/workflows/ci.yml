@@ -1,0 +1,83 @@
+name: macOS checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Lint shell scripts and LaunchAgent template
+        run: |
+          set -euo pipefail
+          for script in install.sh uninstall.sh package.sh tests/*.sh; do
+            bash -n "$script"
+          done
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            brew install shellcheck
+          fi
+          shellcheck install.sh uninstall.sh package.sh tests/*.sh
+          /usr/bin/plutil -lint local.display-handoff.plist
+      - name: Compile Swift binary (Swift 5, Swift 6, and macOS 11 target) and verify version metadata
+        run: |
+          set -euo pipefail
+          version="$(tr -d '\r\n' < VERSION)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          swiftc -swift-version 5 -O Decision.swift main.swift -o "$RUNNER_TEMP/display-handoff"
+          swiftc -swift-version 6 -O Decision.swift main.swift -o "$RUNNER_TEMP/display-handoff-swift6"
+          swiftc -swift-version 5 -target arm64-apple-macos11.0 -O Decision.swift main.swift -o "$RUNNER_TEMP/display-handoff-macos11"
+          "$RUNNER_TEMP/display-handoff" --help | grep -q 'usage: display-handoff'
+          actual_version="$("$RUNNER_TEMP/display-handoff" --version)"
+          test "$actual_version" = "display-handoff $version"
+          grep -q "Version-${version}-" README.md
+          python3 - "$version" <<'PY'
+          import pathlib, re, sys
+          version = sys.argv[1]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+          parts = re.split(r"^## ", text, flags=re.M)
+          hit = next((p for p in parts if p.startswith(version + " ") or p.startswith(version + "\n")), None)
+          assert hit is not None, f"CHANGELOG.md missing section for {version}"
+          body = hit.split("\n", 1)[1].strip() if "\n" in hit else ""
+          assert body, f"CHANGELOG.md section for {version} is empty"
+          PY
+      - name: Run Swift decision unit tests
+        run: |
+          set -euo pipefail
+          swiftc -swift-version 6 -O Decision.swift tests/test_decision.swift -o "$RUNNER_TEMP/test_decision"
+          "$RUNNER_TEMP/test_decision"
+      - name: Run install, uninstall, packaging, and CLI integration tests
+        env:
+          DISPLAY_HANDOFF_BIN: ${{ runner.temp }}/display-handoff
+        run: bash tests/test_install.sh
+      - name: Verify source-only zip packaging from repo checkout
+        run: |
+          set -euo pipefail
+          cp "$RUNNER_TEMP/display-handoff" ./display-handoff
+          trap 'rm -f ./display-handoff' EXIT
+          bash package.sh "$RUNNER_TEMP/display-handoff.zip"
+          zip_listing="$(unzip -Z1 "$RUNNER_TEMP/display-handoff.zip")"
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/VERSION$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/CHANGELOG\.md$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/Decision\.swift$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/main\.swift$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/install\.sh$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/local\.display-handoff\.plist$'
+          printf '%s\n' "$zip_listing" | grep -q '^display-handoff/LICENSE$'
+          if printf '%s\n' "$zip_listing" | grep -Eq '(/|^)(\.git(/|$)|\.github(/|$)|display-handoff$)'; then
+            echo "unexpected git, workflow, or binary artifact in source archive" >&2
+            exit 1
+          fi

@@ -1,0 +1,18 @@
+* text=auto eol=lf
+
+*.swift text eol=lf
+*.sh text eol=lf
+*.plist text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf
+VERSION text eol=lf
+
+*.zip binary
+*.png binary
+
+/.github export-ignore
+/.gitignore export-ignore
+/.gitattributes export-ignore
