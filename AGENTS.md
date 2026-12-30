@@ -12,7 +12,7 @@ This standalone Swift repository owns the macOS CLI and menu bar utility that tu
 - Always commit display configurations with `.forSession` so a reboot resets session display state.
 - Never allow `off` or automatic disable when no usable physical external display is present.
 - Pausing suppresses automatic disable and actively retries enabling the built-in display if it is still off; the safety net remains active at all times.
-- Keep all user-facing CLI text, menu bar labels, comments, and documentation in English.
+- Keep all user-facing CLI text, menu bar labels, comments, filenames, and documentation strictly in English.
 
 ## Validation
 
@@ -37,4 +37,4 @@ Keep `VERSION`, `appVersion` in `main.swift`, the `Version` badge in `README.md`
 
 ## Git workflow
 
-Stage named paths, review diffs, and use single-line commit subjects without trailers. Push only with explicit user authorization.
+Stage named paths, review diffs, and use a single-line Conventional Commits subject (`type[(scope)][!]: description`, no body or trailers). Push only with explicit user authorization.
