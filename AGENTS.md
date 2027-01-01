@@ -37,4 +37,4 @@ Keep `VERSION`, `appVersion` in `main.swift`, the `Version` badge in `README.md`
 
 ## Git workflow
 
-Stage named paths, review diffs, and use a single-line Conventional Commits subject (`type[(scope)][!]: description`, no body or trailers). Push only with explicit user authorization.
+Default ongoing development targets the `develop` branch (or short-lived feature/fix branches off `develop`); `main` is reserved for verified releases merged from `develop` and tagged `vX.Y.Z`. Stage named paths, review diffs, and use a single-line Conventional Commits subject (`type[(scope)][!]: description`, no body or trailers). Push only with explicit user authorization.
